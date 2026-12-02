@@ -306,9 +306,9 @@ async def help_cmd(event: types.Message | types.CallbackQuery, bot: Bot, state: 
         "6. Har bir savol uchun vaqt me'yorini tanlang.\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "👨‍💻 <b>Dasturlash xizmatlari:</b>\n"
-        "Agar sizga ham shaxsiy Web-sayt, Telegram bot, SaaS ilova yoki IT loyihalar kerak bo'lsa, kanalimizni kuzatib boring:\n"
-        "👉 <b>@tirkashovozod</b>\n"
-        "<i>(Kanalga obuna bo'lish ixtiyoriy, botdan doimiy foydalanish bepul!)</i>"
+        "Agar sizga ham shaxsiy Web-sayt, Telegram bot, SaaS ilova yoki IT loyihalar kerak bo'lsa, Adminga murojaat qiling:\n"
+        "👉 <b>@ozodtirkashov</b>\n"
+        
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_hub")]
