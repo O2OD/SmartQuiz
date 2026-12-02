@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import html
+import logging
 import random
 import time
 import uuid
@@ -78,44 +79,81 @@ def cancel_active_quiz(user_id: int) -> bool:
     return had_run
 
 
-def _prepare_questions(raw_questions: list[dict], count: int | None, shuffle_questions: bool) -> list[dict]:
+def _prepare_questions(raw_questions: list[dict], shuffle_questions: bool) -> list[dict]:
     prepared = []
+    if not isinstance(raw_questions, list):
+        return prepared
+
     for item in raw_questions:
-        opts = [str(o)[:100] for o in item.get("variantlar", []) if str(o).strip()]
-        togri = item.get("togri", 0)
-        if len(opts) < 2 or not (0 <= togri < len(opts)):
+        if not isinstance(item, dict):
             continue
-        tagged = [(opt, idx == togri) for idx, opt in enumerate(opts)]
-        random.shuffle(tagged)
-        new_togri = next(i for i, (_, is_ok) in enumerate(tagged) if is_ok)
+        raw_opts = item.get("variantlar", [])
+        if not isinstance(raw_opts, list):
+            continue
+
+        try:
+            togri = int(item.get("togri", 0))
+        except (TypeError, ValueError):
+            continue
+
+        if not (0 <= togri < len(raw_opts)):
+            continue
+
+        cleaned = []
+        seen = set()
+        has_correct = False
+
+        for idx, raw_opt in enumerate(raw_opts):
+            opt_text = str(raw_opt).strip()[:100]
+            if not opt_text:
+                continue
+            is_ok = idx == togri
+            key = opt_text.lower()
+            if key in seen:
+                if is_ok and not has_correct:
+                    for c_idx, (existing_text, _) in enumerate(cleaned):
+                        if existing_text.lower() == key:
+                            cleaned[c_idx] = (existing_text, True)
+                            has_correct = True
+                            break
+                continue
+            seen.add(key)
+            cleaned.append((opt_text, is_ok))
+            if is_ok:
+                has_correct = True
+
+        if len(cleaned) < 2 or not has_correct:
+            continue
+
+        if len(cleaned) > 10:
+            correct_entry = next(entry for entry in cleaned if entry[1])
+            others = [entry for entry in cleaned if not entry[1]][:9]
+            cleaned = [correct_entry] + others
+
+        random.shuffle(cleaned)
+        new_togri = next(i for i, (_, is_ok) in enumerate(cleaned) if is_ok)
+        savol_text = str(item.get("savol", "")).strip()[:275]
+        if not savol_text:
+            continue
+
         prepared.append({
-            "savol": str(item.get("savol", ""))[:275],
-            "variantlar": [text for text, _ in tagged],
+            "savol": savol_text,
+            "variantlar": [text for text, _ in cleaned],
             "togri": new_togri
         })
 
     if shuffle_questions:
         random.shuffle(prepared)
 
-    if count and count < len(prepared):
-        prepared = prepared[:count]
-
     return prepared
 
 
 def _build_launch_kb(quiz_id: str, total: int) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text=f"🚀 Barchasi — Aralash ({total} ta)", callback_data=f"launch_q:{quiz_id}:all:shuffle")],
-        [InlineKeyboardButton(text=f"📋 Barchasi — Tartib bilan ({total} ta)", callback_data=f"launch_q:{quiz_id}:all:ordered")]
-    ]
-    presets = [n for n in (10, 20, 30, 50) if n < total]
-    if presets:
-        rows.append([
-            InlineKeyboardButton(text=f"🎲 {n} ta", callback_data=f"launch_q:{quiz_id}:{n}:shuffle")
-            for n in presets
-        ])
-    rows.append([InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_hub")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🔀 Aralash boshlash ({total} ta)", callback_data=f"launch_q:{quiz_id}:shuffle")],
+        [InlineKeyboardButton(text=f"📋 Tartib bilan boshlash ({total} ta)", callback_data=f"launch_q:{quiz_id}:ordered")],
+        [InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_hub")]
+    ])
 
 
 async def launch_quiz(
@@ -127,7 +165,6 @@ async def launch_quiz(
     time_limit: int,
     raw_questions: list[dict],
     total_quiz_questions: int,
-    count: int | None = None,
     shuffle_questions: bool = True,
     is_mistake_mode: bool = False,
     extra_delete_ids: list[int] | None = None
@@ -136,61 +173,63 @@ async def launch_quiz(
     run_id = uuid.uuid4().hex
     active_runs[user_id] = run_id
 
-    await clean_chat(bot, chat_id, extra_ids=extra_delete_ids)
-    if active_runs.get(user_id) != run_id:
-        return
-
-    questions = _prepare_questions(raw_questions, count, shuffle_questions)
-    if not questions:
-        active_runs.pop(user_id, None)
-        await remove_reply_kb(bot, chat_id)
-        sent = await bot.send_message(
-            chat_id,
-            "⚠️ Bu testda yaroqli savollar topilmadi.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_hub")]
-            ])
-        )
-        track_msg(chat_id, sent.message_id)
-        return
-
-    if not is_mistake_mode:
-        async with async_session_maker() as db_session:
-            db_quiz = await db_session.get(Quiz, quiz_id)
-            if db_quiz:
-                db_quiz.play_count = (db_quiz.play_count or 0) + 1
-                await db_session.commit()
-
-    if active_runs.get(user_id) != run_id:
-        return
-
-    solo_sessions[user_id] = {
-        "run_id": run_id,
-        "quiz_id": quiz_id,
-        "subject": subject,
-        "time_limit": time_limit,
-        "total_quiz_questions": total_quiz_questions,
-        "questions": questions,
-        "current_idx": 0,
-        "score": 0,
-        "misses": 0,
-        "total_missed": 0,
-        "wrong_questions": [],
-        "pause_msgs": [],
-        "status": "active",
-        "elapsed": 0.0,
-        "active_since": None,
-        "active_poll_id": None,
-        "active_poll_msg_id": None,
-        "is_mistake_mode": is_mistake_mode,
-        "shuffle_questions": shuffle_questions,
-        "requested_count": count
-    }
-
-    safe_subject = html.escape(subject)
-    prefix = "🔁 <b>Xatolar ustida ishlash</b>" if is_mistake_mode else f"🚀 <b>{safe_subject}</b>"
-
     try:
+        await clean_chat(bot, chat_id, extra_ids=extra_delete_ids)
+        if active_runs.get(user_id) != run_id:
+            return
+
+        questions = _prepare_questions(raw_questions, shuffle_questions)
+        if not questions:
+            active_runs.pop(user_id, None)
+            await remove_reply_kb(bot, chat_id)
+            sent = await bot.send_message(
+                chat_id,
+                "⚠️ Bu testda yaroqli savollar topilmadi.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_hub")]
+                ])
+            )
+            track_msg(chat_id, sent.message_id)
+            return
+
+        safe_limit = max(5, min(600, int(time_limit or 15)))
+
+        if not is_mistake_mode:
+            async with async_session_maker() as db_session:
+                db_quiz = await db_session.get(Quiz, quiz_id)
+                if db_quiz:
+                    db_quiz.play_count = (db_quiz.play_count or 0) + 1
+                    await db_session.commit()
+
+        if active_runs.get(user_id) != run_id:
+            return
+
+        solo_sessions[user_id] = {
+            "run_id": run_id,
+            "chat_id": chat_id,
+            "quiz_id": quiz_id,
+            "subject": subject,
+            "time_limit": safe_limit,
+            "total_quiz_questions": total_quiz_questions,
+            "questions": questions,
+            "current_idx": 0,
+            "score": 0,
+            "misses": 0,
+            "total_missed": 0,
+            "wrong_questions": [],
+            "pause_msgs": [],
+            "status": "active",
+            "elapsed": 0.0,
+            "active_since": None,
+            "active_poll_id": None,
+            "active_poll_msg_id": None,
+            "is_mistake_mode": is_mistake_mode,
+            "shuffle_questions": shuffle_questions
+        }
+
+        safe_subject = html.escape(subject or "Test")
+        prefix = "🔁 <b>Xatolar ustida ishlash</b>" if is_mistake_mode else f"🚀 <b>{safe_subject}</b>"
+
         msg = await bot.send_message(chat_id, "⏳ Tayyorlaning...")
         track_msg(chat_id, msg.message_id)
         for i in (3, 2, 1):
@@ -214,15 +253,28 @@ async def launch_quiz(
             parse_mode="HTML"
         )
         track_msg(chat_id, start_msg.message_id)
+
+        session = solo_sessions.get(user_id)
+        if not session or session.get("run_id") != run_id:
+            return
+        session["active_since"] = time.time()
+        await ask_solo_question(user_id, bot)
     except TelegramForbiddenError:
         cancel_active_quiz(user_id)
-        return
-
-    session = solo_sessions.get(user_id)
-    if not session or session.get("run_id") != run_id:
-        return
-    session["active_since"] = time.time()
-    await ask_solo_question(user_id, bot)
+    except Exception:
+        logging.exception("launch_quiz error for user=%s quiz=%s", user_id, quiz_id)
+        cancel_active_quiz(user_id)
+        with contextlib.suppress(Exception):
+            await remove_reply_kb(bot, chat_id)
+            err_msg = await bot.send_message(
+                chat_id,
+                "⚠️ Testni boshlashda texnik xatolik yuz berdi. Qaytadan urinib ko'ring.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔄 Qaytadan urinish", callback_data=f"restart_test_{quiz_id}")],
+                    [InlineKeyboardButton(text="🏠 Asosiy menyu", callback_data="back_to_hub")]
+                ])
+            )
+            track_msg(chat_id, err_msg.message_id)
 
 
 async def start_shared_quiz(target, bot: Bot, quiz_id: str):
@@ -249,7 +301,6 @@ async def start_shared_quiz(target, bot: Bot, quiz_id: str):
         time_limit=db_quiz.time_limit,
         raw_questions=db_quiz.questions,
         total_quiz_questions=len(db_quiz.questions),
-        count=None,
         shuffle_questions=True,
         is_mistake_mode=False,
         extra_delete_ids=extra
@@ -262,6 +313,7 @@ async def ask_solo_question(user_id: int, bot: Bot):
         return
 
     run_id = session["run_id"]
+    chat_id = session["chat_id"]
     questions = session["questions"]
     idx = session["current_idx"]
 
@@ -276,7 +328,7 @@ async def ask_solo_question(user_id: int, bot: Bot):
 
         try:
             msg = await bot.send_poll(
-                chat_id=user_id,
+                chat_id=chat_id,
                 question=q_text,
                 options=options,
                 type="quiz",
@@ -285,9 +337,9 @@ async def ask_solo_question(user_id: int, bot: Bot):
                 open_period=session["time_limit"],
                 reply_markup=active_kb
             )
-            track_msg(user_id, msg.message_id)
+            track_msg(chat_id, msg.message_id)
             if active_runs.get(user_id) != run_id or session.get("status") != "active":
-                await delete_ids(bot, user_id, [msg.message_id])
+                await delete_ids(bot, chat_id, [msg.message_id])
                 return
 
             poll_id = msg.poll.id
@@ -299,7 +351,8 @@ async def ask_solo_question(user_id: int, bot: Bot):
         except TelegramForbiddenError:
             cancel_active_quiz(user_id)
             return
-        except TelegramBadRequest:
+        except TelegramBadRequest as e:
+            logging.warning("send_poll skipped q_idx=%s user=%s err=%s", idx, user_id, e)
             session["current_idx"] += 1
             idx = session["current_idx"]
             continue
@@ -340,12 +393,12 @@ async def monitor_poll_timeout(user_id: int, run_id: str, poll_id: str, timeout:
             session["active_since"] = None
         try:
             p_msg = await bot.send_message(
-                chat_id=user_id,
+                chat_id=session["chat_id"],
                 text="⏸ <b>Test avtomatik pauza qilindi.</b>\nKetma-ket 2 ta savolga javob bermadingiz.",
                 reply_markup=paused_kb,
                 parse_mode="HTML"
             )
-            track_msg(user_id, p_msg.message_id)
+            track_msg(session["chat_id"], p_msg.message_id)
             session["pause_msgs"].append(p_msg.message_id)
         except TelegramForbiddenError:
             cancel_active_quiz(user_id)
@@ -459,7 +512,6 @@ async def manual_restart_msg(message: types.Message, bot: Bot, state: FSMContext
     quiz_id = session["quiz_id"]
     is_mistake_mode = session["is_mistake_mode"]
     shuffle_questions = session["shuffle_questions"]
-    requested_count = session["requested_count"]
 
     if is_mistake_mode:
         await launch_quiz(
@@ -471,7 +523,6 @@ async def manual_restart_msg(message: types.Message, bot: Bot, state: FSMContext
             time_limit=session["time_limit"],
             raw_questions=session["questions"],
             total_quiz_questions=session["total_quiz_questions"],
-            count=None,
             shuffle_questions=True,
             is_mistake_mode=True,
             extra_delete_ids=[message.message_id]
@@ -504,7 +555,6 @@ async def manual_restart_msg(message: types.Message, bot: Bot, state: FSMContext
         time_limit=db_quiz.time_limit,
         raw_questions=db_quiz.questions,
         total_quiz_questions=len(db_quiz.questions),
-        count=requested_count,
         shuffle_questions=shuffle_questions,
         is_mistake_mode=False,
         extra_delete_ids=[message.message_id]
@@ -529,7 +579,7 @@ async def open_quiz_settings(call: types.CallbackQuery, bot: Bot, state: FSMCont
         call.message.chat.id,
         f"⚙️ <b>{safe_subject}</b>\n"
         f"📊 Jami savollar: <b>{total} ta</b> | ⏱ Vaqt: <b>{db_quiz.time_limit}s</b>\n\n"
-        "Test rejimini va savollar sonini tanlang:",
+        "Testni qaysi tartibda boshlaymiz?",
         reply_markup=_build_launch_kb(quiz_id, total),
         parse_mode="HTML"
     )
@@ -541,11 +591,13 @@ async def open_quiz_settings(call: types.CallbackQuery, bot: Bot, state: FSMCont
 async def launch_quiz_callback(call: types.CallbackQuery, bot: Bot, state: FSMContext):
     await state.clear()
     parts = call.data.split(":")
-    if len(parts) != 4:
+    if len(parts) == 3:
+        _, quiz_id, mode = parts
+    elif len(parts) == 4:
+        _, quiz_id, _, mode = parts
+    else:
         return await call.answer("Noto'g'ri buyruq.", show_alert=True)
 
-    _, quiz_id, count_str, mode = parts
-    count = None if count_str == "all" else int(count_str)
     shuffle_questions = mode == "shuffle"
 
     async with async_session_maker() as session:
@@ -564,7 +616,6 @@ async def launch_quiz_callback(call: types.CallbackQuery, bot: Bot, state: FSMCo
         time_limit=db_quiz.time_limit,
         raw_questions=db_quiz.questions,
         total_quiz_questions=len(db_quiz.questions),
-        count=count,
         shuffle_questions=shuffle_questions,
         is_mistake_mode=False,
         extra_delete_ids=[call.message.message_id]
@@ -588,7 +639,6 @@ async def retry_mistakes_callback(call: types.CallbackQuery, bot: Bot, state: FS
         time_limit=data["time_limit"],
         raw_questions=data["questions"],
         total_quiz_questions=data["total_quiz_questions"],
-        count=None,
         shuffle_questions=True,
         is_mistake_mode=True,
         extra_delete_ids=[call.message.message_id]
@@ -680,6 +730,7 @@ async def show_top_10(call: types.CallbackQuery, bot: Bot, state: FSMContext):
 
 async def finish_solo_test(user_id: int, bot: Bot, session: dict, force_stop: bool = False):
     _clear_active_poll(session)
+    chat_id = session["chat_id"]
 
     elapsed = session.get("elapsed", 0.0)
     if session.get("active_since") is not None:
@@ -771,14 +822,14 @@ async def finish_solo_test(user_id: int, bot: Bot, session: dict, force_stop: bo
     )
 
     try:
-        await remove_reply_kb(bot, user_id)
+        await remove_reply_kb(bot, chat_id)
         res_msg = await bot.send_message(
-            user_id,
+            chat_id,
             text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
             parse_mode="HTML"
         )
-        await clean_chat(bot, user_id, keep_id=res_msg.message_id)
-        track_msg(user_id, res_msg.message_id)
+        await clean_chat(bot, chat_id, keep_id=res_msg.message_id)
+        track_msg(chat_id, res_msg.message_id)
     except TelegramForbiddenError:
         pass
